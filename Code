@@ -1,0 +1,315 @@
+import os
+import cv2
+import face_recognition
+import numpy as np
+import requests
+import torch
+import torchvision.transforms as transforms
+import time
+import sys
+
+# Attempt to import the mask model.
+# NOTE: You must have the 'facemask_detection' folder in your project directory.
+try:
+    from facemask_detection.pre_trained_models import get_model
+except ImportError:
+    print("[ERROR] Could not find 'facemask_detection' module.")
+    print("Ensure you have the mask detection files in the correct folder.")
+    sys.exit(1)
+
+# ==========================
+# CONFIGURATION
+# ==========================
+# Default IP for ESP32 AP is usually 192.168.4.1
+ESP_IP = "192.168.4.1"
+UNLOCK_URL = f"http://{ESP_IP}/UNLOCK"  # Case sensitive match with Arduino
+LOCK_URL = f"http://{ESP_IP}/LOCK"
+
+AUTHORIZED_DIR = "authorized/"
+AUTH_THRESHOLD = 0.50
+MASK_CONFIDENCE = 0.70
+REQUIRED_STABLE_FRAMES = 10
+BLUR_THRESHOLD = 60.0
+MAX_FACE_RATIO = 0.40
+MIN_FACE_ASPECT = 0.75
+STAGE_TIMEOUT = 30
+TRACKING_TOLERANCE = 150
+
+# ==========================
+# 1. SETUP RESOURCES
+# ==========================
+face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+
+auth_encodings = []
+if not os.path.exists(AUTHORIZED_DIR):
+    os.makedirs(AUTHORIZED_DIR)
+    print(f"[WARNING] Created '{AUTHORIZED_DIR}' folder. Please add face images there!")
+
+print("[INFO] Loading authorized faces...")
+loaded_count = 0
+for file in os.listdir(AUTHORIZED_DIR):
+    if file.lower().endswith((".jpg", ".png", ".jpeg")):
+        path = os.path.join(AUTHORIZED_DIR, file)
+        try:
+            img = face_recognition.load_image_file(path)
+            encs = face_recognition.face_encodings(img)
+            if len(encs) > 0:
+                auth_encodings.append(encs[0])
+                loaded_count += 1
+                print(f"  - Loaded: {file}")
+            else:
+                print(f"  - Skipped (No face found): {file}")
+        except Exception as e:
+            print(f"  - Error loading {file}: {e}")
+
+if loaded_count == 0:
+    print("[WARNING] No authorized faces loaded! Verification will fail.")
+
+# Select Device (Supports CUDA, MPS, CPU)
+if torch.cuda.is_available():
+    device = torch.device("cuda")
+elif torch.backends.mps.is_available():
+    device = torch.device("mps")
+else:
+    device = torch.device("cpu")
+print(f"[INFO] Using inference device: {device}")
+
+mask_model = get_model("tf_efficientnet_b0_ns_2020-07-29")
+mask_model = mask_model.to(device)
+mask_model.eval()
+
+preprocess = transforms.Compose([
+    transforms.ToPILImage(),
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+])
+
+
+# ==========================
+# 2. HELPER FUNCTIONS
+# ==========================
+def trigger_door(action):
+    """Sends command to ESP32. Returns True if successful."""
+    url = UNLOCK_URL if action == "UNLOCK" else LOCK_URL
+    try:
+        # Added timeout to prevent freezing
+        response = requests.get(url, timeout=2.0)
+        if response.status_code == 200:
+            print(f"[NETWORK] Door Command Sent: {action}")
+            return True
+    except requests.exceptions.ConnectTimeout:
+        print(f"[NETWORK ERROR] Connection Timed Out. Is PC connected to 'Smart_Door' WiFi?")
+    except requests.exceptions.ConnectionError:
+        print(f"[NETWORK ERROR] Connection Failed. Check ESP32 IP.")
+    except Exception as e:
+        print(f"[NETWORK ERROR] {e}")
+    return False
+
+
+def calculate_blur(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return cv2.Laplacian(gray, cv2.CV_64F).var()
+
+
+# Global State
+STATE = "IDLE"
+BTN_X, BTN_Y, BTN_W, BTN_H = 220, 380, 200, 60
+step2_start_time = 0
+unlock_timer = 0
+stable_frame_count = 0
+required_frames_dynamic = 10
+target_center_x = 0
+target_center_y = 0
+
+
+def mouse_callback(event, x, y, flags, param):
+    global STATE, stable_frame_count
+    if event == cv2.EVENT_LBUTTONDOWN:
+        if STATE == "IDLE":
+            if BTN_X <= x <= BTN_X + BTN_W and BTN_Y <= y <= BTN_Y + BTN_H:
+                print("[UI] Starting Verification...")
+                STATE = "STEP1_FACE"
+                stable_frame_count = 0
+
+
+# ==========================
+# 3. MAIN LOOP
+# ==========================
+cap = cv2.VideoCapture(0)
+cap.set(3, 640)
+cap.set(4, 480)
+
+cv2.namedWindow("Door Security System")
+cv2.setMouseCallback("Door Security System", mouse_callback)
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("[ERROR] Camera not found!")
+        break
+
+    h_frame, w_frame, _ = frame.shape
+    total_screen_area = w_frame * h_frame
+
+    # ----------------------------------------
+    # STATE: IDLE
+    # ----------------------------------------
+    if STATE == "IDLE":
+        cv2.rectangle(frame, (BTN_X, BTN_Y), (BTN_X + BTN_W, BTN_Y + BTN_H), (200, 200, 200), -1)
+        cv2.putText(frame, "START SCAN", (BTN_X + 25, BTN_Y + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+
+    # ----------------------------------------
+    # STATE: STEP 1 - IDENTITY
+    # ----------------------------------------
+    elif STATE == "STEP1_FACE":
+        cv2.putText(frame, "STEP 1: SHOW FACE (NO MASK)", (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+
+        blur_val = calculate_blur(frame)
+        if blur_val < BLUR_THRESHOLD:
+            cv2.putText(frame, "HOLD STILL!", (50, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3)
+        else:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            faces = face_cascade.detectMultiScale(gray, 1.1, 4, minSize=(60, 60))
+
+            for (x, y, w_box, h_box) in faces:
+                top, right, bottom, left = y, x + w_box, y + h_box, x
+
+                # Optimize: Convert only the face region for encoding?
+                # Currently converts whole frame, which is safer but slower.
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+                # We pass the specific box location to speed up encoding finding
+                encs = face_recognition.face_encodings(rgb_frame, [(top, right, bottom, left)])
+
+                if encs:
+                    dists = face_recognition.face_distance(auth_encodings, encs[0])
+                    if len(dists) > 0:
+                        best_dist = np.min(dists)
+                        if best_dist < AUTH_THRESHOLD:
+                            print(f"[STEP 1] User Verified! Dist: {best_dist:.2f}")
+                            STATE = "STEP2_MASK"
+                            step2_start_time = time.time()
+                            stable_frame_count = 0
+                            target_center_x = left + (w_box // 2)
+                            target_center_y = top + (h_box // 2)
+                            cv2.rectangle(frame, (left, top), (right, bottom), (0, 255, 0), 2)
+                            break
+                        else:
+                            cv2.rectangle(frame, (left, top), (right, bottom), (0, 0, 255), 2)
+                            cv2.putText(frame, "UNKNOWN", (left, bottom + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                                        (0, 0, 255), 2)
+
+    # ----------------------------------------
+    # STATE: STEP 2 - COMPLIANCE
+    # ----------------------------------------
+    elif STATE == "STEP2_MASK":
+        remaining = int(STAGE_TIMEOUT - (time.time() - step2_start_time))
+        if remaining <= 0:
+            STATE = "IDLE"
+            stable_frame_count = 0
+
+        cv2.putText(frame, f"STEP 2: PUT ON MASK ({remaining}s)", (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                    (0, 165, 255), 2)
+
+        blur_val = calculate_blur(frame)
+        if blur_val < BLUR_THRESHOLD:
+            cv2.putText(frame, "HOLD STILL!", (50, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 3)
+        else:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            faces = face_cascade.detectMultiScale(gray, 1.1, 3, minSize=(60, 60))
+
+            best_face = None
+            min_dist_to_target = 9999
+
+            for (x, y, w_box, h_box) in faces:
+                curr_cx = x + (w_box // 2)
+                curr_cy = y + (h_box // 2)
+                dist_to_target = np.sqrt((curr_cx - target_center_x) ** 2 + (curr_cy - target_center_y) ** 2)
+
+                if dist_to_target < min_dist_to_target:
+                    min_dist_to_target = dist_to_target
+                    best_face = (x, y, w_box, h_box)
+
+            if best_face and min_dist_to_target < TRACKING_TOLERANCE:
+                x, y, w_box, h_box = best_face
+                top, right, bottom, left = y, x + w_box, y + h_box, x
+
+                target_center_x = x + (w_box // 2)
+                target_center_y = y + (h_box // 2)
+
+                # Crosshair
+                cv2.line(frame, (target_center_x - 10, target_center_y), (target_center_x + 10, target_center_y),
+                         (0, 255, 255), 2)
+                cv2.line(frame, (target_center_x, target_center_y - 10), (target_center_x, target_center_y + 10),
+                         (0, 255, 255), 2)
+
+                face_area = w_box * h_box
+                face_ratio = face_area / total_screen_area
+                aspect_ratio = w_box / float(h_box)
+
+                if face_ratio > MAX_FACE_RATIO:
+                    cv2.putText(frame, "TOO CLOSE!", (50, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 3)
+                    stable_frame_count = 0
+                elif aspect_ratio < MIN_FACE_ASPECT:
+                    cv2.putText(frame, "LOOK STRAIGHT!", (50, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 3)
+                    stable_frame_count = max(0, stable_frame_count - 2)
+                else:
+                    cv2.rectangle(frame, (left, top), (right, bottom), (255, 255, 0), 2)
+                    face_crop = frame[top:bottom, left:right]
+
+                    if face_crop.size > 0:
+                        face_input = preprocess(cv2.cvtColor(face_crop, cv2.COLOR_BGR2RGB)).unsqueeze(0).to(device)
+                        with torch.no_grad():
+                            preds = mask_model(face_input)
+                            if preds.shape[1] == 1:
+                                mask_prob = torch.sigmoid(preds).item()
+                            else:
+                                probs = torch.nn.functional.softmax(preds, dim=1).cpu().numpy()
+                                mask_prob = probs[0][1]
+
+                        if mask_prob > 0.85:
+                            required_frames_dynamic = 6
+                            status_color = (0, 255, 0)
+                        elif mask_prob > MASK_CONFIDENCE:
+                            required_frames_dynamic = 15
+                            status_color = (0, 165, 255)
+                        else:
+                            status_color = (0, 0, 255)
+                            required_frames_dynamic = 15
+
+                        if mask_prob > MASK_CONFIDENCE:
+                            stable_frame_count += 1
+                        else:
+                            stable_frame_count = 0
+
+                        progress = int((stable_frame_count / required_frames_dynamic) * 100)
+                        cv2.putText(frame, f"Mask Score: {mask_prob * 100:.0f}%", (left, bottom + 25),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                        cv2.putText(frame, f"Verifying: {progress}%", (left, top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                                    status_color, 2)
+
+                        if stable_frame_count >= required_frames_dynamic:
+                            print(f"[STEP 2] Success! Unlock initiated.")
+                            STATE = "GRANTED"
+                            unlock_timer = time.time()
+                            trigger_door("UNLOCK")
+            else:
+                cv2.putText(frame, "RETURN TO CENTER", (50, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                stable_frame_count = 0
+
+    # ----------------------------------------
+    # STATE: GRANTED
+    # ----------------------------------------
+    elif STATE == "GRANTED":
+        cv2.rectangle(frame, (0, 0), (w_frame, h_frame), (0, 255, 0), 10)
+        cv2.putText(frame, "ACCESS GRANTED", (180, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 3)
+
+        if time.time() - unlock_timer > 4:  # Wait 4 seconds (matches Arduino delay)
+            STATE = "IDLE"
+
+    cv2.imshow("Door Security System", frame)
+    if cv2.waitKey(1) == 27: break
+
+cap.release()
+cv2.destroyAllWindows()
